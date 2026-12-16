@@ -964,6 +964,11 @@ class TestDumpJobAd:
         monkeypatch.chdir(elsewhere)
         assert self._dumped_cmd(tmp_path, "tool") == str(on_path)
 
+    def test_windows_path_kept(self, tmp_path, on_path):
+        """Old ClassAd format doesn't escape backslashes"""
+        cmd = r"C:\new\missing.exe"
+        assert self._dumped_cmd(tmp_path, cmd) == cmd
+
     def test_executable_found_nowhere_left_alone(self, tmp_path, on_path):
         assert self._dumped_cmd(tmp_path, tmp_path / "missing") == str(tmp_path / "missing")
 
@@ -1318,6 +1323,68 @@ class TestManualEngineStarterLaunch:
         self._run_once(engine, returncode=0)
         assert not list(node_dir.glob("procd_pipe*"))
         assert (node_dir / "StarterLog").exists()
+
+    def test_windows_procd_pipe_unique_per_node(self, make_jdl, fake_starter, monkeypatch):
+        """Its default there is the same for every node: the second starter
+        to run at once would fail its job"""
+        monkeypatch.setattr(manual_engine_module, "_ON_WINDOWS", True)
+        dag = HTCondorDataFlow(files=[str(make_jdl(n, task_id=i)) for i, n in enumerate("ab")]).generate()
+        engine = ManualEngine(dag)
+        with patch.object(manual_engine_module.subprocess, "Popen") as popen:
+            engine.Bootstrap()
+            engine.Execute()
+        engine.ReleaseLock()
+        pipes = [call.kwargs["env"]["_CONDOR_PROCD_ADDRESS"] for call in popen.call_args_list]
+        assert len(set(pipes)) == 2
+        assert all(pipe.startswith("\\\\.\\pipe\\htflow_") for pipe in pipes)
+
+    def _sandbox_after_reaping(self, engine, tmp_path, *, killed=False):
+        """Reap a starter (pid 4242) that left its sandbox behind; returns it"""
+        engine_, _, node = engine
+        sandbox = tmp_path / "flowman" / "execute" / "dir_4242"
+        (sandbox / "scratch").mkdir(parents=True)
+        with patch.object(manual_engine_module.subprocess, "Popen") as popen:
+            popen.return_value.pid = 4242
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            engine_.Bootstrap()
+            engine_.Execute()
+            node.internal._killed = killed
+            engine_.Update()
+        return sandbox
+
+    def test_windows_sandbox_removed_once_reaped(self, engine, tmp_path, monkeypatch):
+        monkeypatch.setattr(manual_engine_module, "_ON_WINDOWS", True)
+        assert not self._sandbox_after_reaping(engine, tmp_path).exists()
+
+    def test_windows_killed_starters_sandbox_kept(self, engine, tmp_path, monkeypatch):
+        """Its job may still be running there"""
+        monkeypatch.setattr(manual_engine_module, "_ON_WINDOWS", True)
+        assert self._sandbox_after_reaping(engine, tmp_path, killed=True).exists()
+
+    def test_sandbox_removal_retried(self, tmp_path, monkeypatch):
+        """The procd holding it may outlive its starter by a moment"""
+        sandbox = tmp_path / "dir_4242"
+        sandbox.mkdir()
+        real, attempts = manual_engine_module.shutil.rmtree, []
+
+        def rmtree(path, ignore_errors):
+            attempts.append(path)
+            if len(attempts) == 3:
+                real(path)
+        monkeypatch.setattr(manual_engine_module.shutil, "rmtree", rmtree)
+        monkeypatch.setattr(manual_engine_module, "sleep", lambda s: None)
+        manual_engine_module._remove_sandbox(sandbox)
+        assert len(attempts) == 3
+        assert not sandbox.exists()
+
+    def test_sandbox_removal_given_up_on(self, tmp_path, monkeypatch):
+        sandbox = tmp_path / "dir_4242"
+        sandbox.mkdir()
+        monkeypatch.setattr(manual_engine_module.shutil, "rmtree", lambda path, ignore_errors: None)
+        monkeypatch.setattr(manual_engine_module, "SANDBOX_REMOVE_TIMEOUT", 0.2)
+        manual_engine_module._remove_sandbox(sandbox)
+        assert sandbox.exists()
 
     def test_pid_forgotten_once_reaped(self, engine, tmp_path):
         """A reaped starter's pid may be reused: the next run mustn't wait on it"""

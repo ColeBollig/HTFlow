@@ -101,7 +101,7 @@ except ImportError:
         except ValueError:
             pass
         if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-            return value[1:-1]
+            return value[1:-1].replace('\\"', '"')
         return value
 
     class _ClassAd:
@@ -123,7 +123,9 @@ except ImportError:
             elif isinstance(value, bool):
                 text = "true" if value else "false"
             elif isinstance(value, str):
-                text = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                # Old ClassAd format escapes only quotes: a Windows path's
+                # backslashes stay as they are
+                text = '"' + value.replace('"', '\\"') + '"'
             else:
                 text = str(value)
             self._set(name, text)

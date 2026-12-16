@@ -68,9 +68,9 @@ class TestProcessStart:
         assert starters._process_start(child.pid) == pytest.approx(time.time(), abs=10)
 
     def test_no_such_process(self):
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        assert starters._process_start(proc.pid) is None
+        # Not one that has exited: Windows still finds those while anything
+        # (here, its Popen) holds a handle to them
+        assert starters._process_start(0x7ffffffc) is None
 
     @pytest.mark.skipif(os.name == "nt" or os.getuid() == 0, reason="needs a POSIX non-root user")
     def test_another_users_process(self):

@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import shlex
 import logging
+import uuid
 import classad2
 import htcondor2
 
@@ -41,6 +42,10 @@ STARTER_SHUTDOWN_TIMEOUT = 30
 # How long Stop() waits for a just-launched condor_starter to write its
 # command address before giving up on shutting it down cleanly.
 STARTER_ADDRESS_TIMEOUT = 5
+
+# Windows: how long to keep trying to remove an exited starter's sandbox,
+# while its condor_procd finishes exiting too (see _remove_sandbox).
+SANDBOX_REMOVE_TIMEOUT = 2
 
 # How long a node's `condor_submit -dump` may take before the node fails.
 DUMP_TIMEOUT = 60
@@ -248,6 +253,23 @@ def _remove_procd_pipes(node_dir: Path) -> None:
     output of a job, transferring it could block opening them."""
     for pipe in node_dir.glob("procd_pipe*"):
         _remove(pipe)
+
+
+def _remove_sandbox(sandbox: Path) -> None:
+    """Windows: remove the sandbox a cleanly exited starter left behind. The
+    starter can't: the condor_procd it runs has its working directory in
+    there, which Windows won't delete, and may outlive it by a moment. One
+    still there after SANDBOX_REMOVE_TIMEOUT seconds is left to the next run
+    (see ManualEngine.__remove_stale_sandboxes)."""
+    deadline = now() + SANDBOX_REMOVE_TIMEOUT
+    while os.path.exists(sandbox):
+        shutil.rmtree(sandbox, ignore_errors=True)
+        if not os.path.exists(sandbox):
+            return
+        if now() >= deadline:
+            logger.debug("Could not remove sandbox %s", sandbox)
+            return
+        sleep(0.1)
 
 
 def _windowed(items, start, finish, limit: int) -> None:
@@ -582,12 +604,17 @@ class ManualNode(NodeInternal):
         env["_CONDOR_LOG"] = str(self._node_dir)
         env["_CONDOR_STARTER_LOG"] = str(self._node_dir / "StarterLog")
         # ...and its private condor_procd's pipe (PROCD_ADDRESS defaults to
-        # $(RUN)/procd_pipe, or on Windows a pipe named after LOCK). The
-        # installation's own LOCK/RUN may not exist without a running
-        # condor_master, or not be writable by HTFlow's user; and each
-        # starter needs its own, or concurrent ones would share a pipe.
+        # $(RUN)/procd_pipe). The installation's own LOCK/RUN may not exist
+        # without a running condor_master, or not be writable by HTFlow's
+        # user; and each starter needs its own, or concurrent ones would
+        # share a pipe.
         env["_CONDOR_LOCK"] = str(self._node_dir)
         env["_CONDOR_RUN"] = str(self._node_dir)
+        if _ON_WINDOWS:
+            # Here the default is named after LOCK's parent directory, which
+            # every node shares. Not named after the node's own directory
+            # either: a pipe's name can't exceed 256 characters.
+            env["_CONDOR_PROCD_ADDRESS"] = rf"\\.\pipe\htflow_{uuid.uuid4().hex}"
         env["_CONDOR_STARTER_ADDRESS_FILE"] = str(self._address_file)
         env.update(_parent_watch_env())
 
@@ -619,6 +646,9 @@ class ManualNode(NodeInternal):
         if self._starter is not None:
             _remove(self._pid_file)
             _remove_procd_pipes(self._node_dir)
+            # A killed starter's job may still be running in its sandbox
+            if _ON_WINDOWS and not self._killed:
+                _remove_sandbox(self._execute_dir / f"dir_{self._proc.pid}")
 
     def CheckExit(self) -> Optional[str]:
         """Return why this node's exited process failed, or None if it succeeded"""
