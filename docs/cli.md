@@ -74,6 +74,18 @@ Shared by the same commands as `--job-shapes` above.
 
 ---
 
+## Mode-Specific Flags
+
+Some flags only apply to particular engine modes. `execute ENGINE` and `submit htcondor --mode MODE` check them the same way: giving one with a mode it doesn't apply to exits with code **125**, naming the flag and the modes it does apply to, before anything else happens. An empty value (e.g. `--container "$UNSET"`) counts as not given.
+
+| Flag | Modes | Accepted by |
+|---|---|---|
+| `--condor-starter`, `--no-condor-starter` | `manual` | `execute`, `submit htcondor` (forwarded to the inner `execute`) |
+| `--no-shared-fs` | `manual` | `submit htcondor` |
+| `--container IMAGE` | `manual` | `submit htcondor` |
+
+See [`docs/commands.md`](commands.md#mode-specific-flags) for how these are declared.
+
 ## Commands
 
 ### `htflow convert [FILE]`
@@ -102,7 +114,7 @@ If a job-type shape or `--resolve-from` changes a node's transfer lists, `conver
 Execute the dataflow using the specified engine.
 
 ```
-htflow execute manual --jdl a.sub b.sub [--interval SECONDS] [--max-active-nodes N]
+htflow execute manual --jdl a.sub b.sub [--interval SECONDS] [--max-active-nodes N] [--condor-starter | --no-condor-starter]
 htflow execute manual --dir ./jobs/
 htflow execute monitor --jdl a.sub b.sub [--interval SECONDS] [--max-active-nodes N]
 ```
@@ -112,6 +124,7 @@ htflow execute monitor --jdl a.sub b.sub [--interval SECONDS] [--max-active-node
 | `ENGINE` | Engine to use — `manual` (local subprocesses) or `monitor` (submits to a local HTCondor Schedd and watches it) — see [`docs/engines.md`](engines.md) |
 | `--interval SECONDS` | Polling interval in seconds (default: `1.0`) |
 | `--max-active-nodes N` | Maximum number of nodes actively executing at once, enforced identically by every engine (default: `100`). `-1` = unlimited, `0` = execute no nodes, `N` = cap at `N`. Any other value (e.g. a value below `-1`) exits with code **2**. See [`docs/config.md`](config.md) / [`docs/engines.md`](engines.md). |
+| `--condor-starter`, `--no-condor-starter` | `manual` engine only. Enable/disable launching nodes through a local `condor_starter`, which honors much more of each JDL than launching its `executable` directly. Default (neither): use one when a usable one is found, unless running as root. `--condor-starter` makes it required — the command exits with code **125** if none is usable, or when running as root. Given with another engine, the command exits with code **125** (see [Mode-specific flags](#mode-specific-flags)). See [Launch modes](engines.md#launch-modes). |
 
 Also accepts the shared [`--job-shapes PATH`](#job-type-shapes-flag) flag.
 
@@ -119,7 +132,7 @@ By default, each task runs with HTFlow's own current working directory; pass `--
 
 The engine acquires an exclusive lock on `flowman/flowman.lock` before starting. If another engine is already running (lock held), the command exits immediately with code **75**.
 
-On `SIGINT` or `SIGTERM`, the lock is released before exit — `manual` kills its running subprocesses first; `monitor` removes its submitted jobs from the schedd first.
+On `SIGINT` or `SIGTERM`, the engine's running tasks are stopped and the lock is released before exit: `manual` stops its running subprocesses first (see [`ManualEngine.Cleanup()`](engines.md#cleanup)); `monitor` removes its submitted jobs from the schedd first. Any other end — `SIGHUP` (e.g. the terminal closing), `SIGBREAK` (Ctrl+Break on Windows), `SIGKILL`, or an unexpected error escaping the run loop — skips that cleanup: `monitor`'s submitted jobs stay queued for a later run to recover, and `manual`'s `condor_starter`s notice HTFlow is gone and shut themselves down, killing their jobs (within about 5 seconds on POSIX, at once on Windows; see [Orphaned starters](engines.md#orphaned-starters)). Cleanup runs at most once: a further signal while it is in progress (which, with `condor_starter`s shutting down cleanly, can take a while) is logged and ignored rather than abandoning it partway. A signal that arrives while the engine is launching tasks is acted on as soon as that launch finishes, so no task is started but missed by the cleanup. That holds even if the launch fails: the error is logged and the interrupt still wins. Both engines stop launching (or submitting) further tasks as soon as such a signal arrives, and `manual` kills a `condor_submit -dump` already running for a node (within about 0.1 seconds), failing that one node. A signal arriving once the run has finished is ignored, so it can't replace the run's own exit code. A signal HTFlow was started with ignored stays ignored — e.g. `SIGINT` for a background job of a non-interactive shell.
 
 `manual` writes state to `flowman/manual.state` as nodes complete, allowing a future run to resume from where the interrupted run left off. `monitor` instead watches (and, on restart, replays) the real HTCondor job event log at `flowman/dataflow.shared.log` — every job it submits writes there in addition to whatever `log` its own JDL sets.
 
@@ -134,7 +147,7 @@ Submit the workflow as a managed job to the given backend, rather than executing
 Submits an HTCondor job that itself runs `htflow execute <mode>` against the same dataflow, instead of running the engine in the current process:
 
 ```
-htflow submit htcondor --mode manual --jdl a.sub b.sub [--interval SECONDS] [--no-shared-fs] [--container IMAGE] [--dry-run]
+htflow submit htcondor --mode manual --jdl a.sub b.sub [--interval SECONDS] [--no-shared-fs] [--container IMAGE] [--condor-starter | --no-condor-starter] [--dry-run]
 htflow submit htcondor --mode monitor --dir ./jobs/ [--interval SECONDS] [--dry-run]
 ```
 
@@ -144,6 +157,7 @@ htflow submit htcondor --mode monitor --dir ./jobs/ [--interval SECONDS] [--dry-
 | `--interval SECONDS` | Polling interval passed through to the inner `htflow execute` (default: `1.0`) |
 | `--no-shared-fs` | `--mode manual` only. Don't assume a shared filesystem with the execute node: really transfers root/JDL/job-shapes files in and leaf files + `flowman/` back out via `transfer_input_files`/`transfer_output_files`, instead of assuming they're already there. |
 | `--container IMAGE` | `--mode manual` only. Sets `container_image`, making the job a container job. |
+| `--condor-starter`, `--no-condor-starter` | `--mode manual` only. Forwarded as-is to the inner `htflow execute manual` (see [`execute`](#htflow-execute-engine)); neither is forwarded when neither is given, so the inner engine uses a `condor_starter` when the execute node has a usable one. |
 | `--dry-run` | Print the generated HTCondor submit description instead of submitting it. Touches nothing on disk — `flowman/` is only created once a submission actually happens (see below). |
 | `--submit-output PATH` | Where the submitted job's own stdout goes (default: `flowman/submit.<mode>.debug`) |
 | `--submit-error PATH` | Where the submitted job's own stderr goes (default: same file as `--submit-output`, matching the default's own combined stream) |
@@ -164,7 +178,7 @@ The generated submit description runs `python -m htflow execute <mode> ...` (`ex
 
 Both universes need `htcondor2`/`classad2` importable inside the submitted job itself (to parse the inner JDL, or to talk to a live `htcondor2.Schedd()`), so whenever the job is guaranteed to run in the submitter's own environment — always for `monitor`, and for `manual` outside `--no-shared-fs` — a scoped `getenv` (not `getenv = true`) forwards `CONDOR_CONFIG`/`PYTHONPATH`/`PATH`/etc, loosely mirroring DAGMan's own manager-job `getenv` filter (`src/condor_utils/dagman_utils.cpp`). `--no-shared-fs` forwards none of it: a genuinely different execute node shouldn't inherit the submit host's own config/bindings paths. Prints the submitted cluster id on success.
 
-If no `python`/`python3` can be found on `PATH`, or the dataflow itself is invalid (same checks as `execute`/`convert`), the command exits with code **125** before ever touching the schedd.
+If no `python`/`python3` can be found on `PATH`, the dataflow itself is invalid (same checks as `execute`/`convert`), or a mode-specific flag (`--no-shared-fs`, `--container`, `--[no-]condor-starter` — all `--mode manual` only) is given with another mode (see [Mode-specific flags](#mode-specific-flags)), the command exits with code **125** before ever touching the schedd.
 
 ---
 
@@ -214,7 +228,7 @@ htflow cleanup
 
 No `--jdl` or `--dir` flags are needed or accepted.
 
-If another engine is currently running (lock held), cleanup refuses and exits with code **75**. If `flowman/` does not exist, a message is printed and the command exits successfully.
+If another engine is currently running (lock held), or a `condor_starter` left by an `execute manual` that died is [still shutting down](engines.md#orphaned-starters), cleanup refuses and exits with code **75**. One left by a run on another host can't be checked on, so cleanup only warns about it. If `flowman/` does not exist, a message is printed and the command exits successfully.
 
 ---
 
@@ -225,5 +239,5 @@ If another engine is currently running (lock held), cleanup refuses and exits wi
 | `0` | Success |
 | `1` | One or more workflow tasks failed during `execute`, or `execute` was interrupted via `SIGINT`/`SIGTERM` |
 | `2` | Invalid command-line arguments (bad flag values, unknown flags) or no JDL files found |
-| `75` | Engine already running — lock is held by another process |
-| `125` | Setup or configuration failure — bad file, assumption violation, or `htflow` invoked with no subcommand at all |
+| `75` | Engine already running — lock is held by another process — or, for `cleanup`, a `condor_starter` an earlier `execute manual` left running is still shutting down |
+| `125` | Setup or configuration failure — bad file, assumption violation, a mode-specific flag given with another mode, `execute manual --condor-starter` with no usable `condor_starter` or as root, a `condor_starter` an earlier `execute manual` left running that doesn't shut down in time, or `htflow` invoked with no subcommand at all |

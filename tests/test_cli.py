@@ -12,16 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import time
+import os
+import subprocess
 import sys
 import json
+import logging
+import argparse
 import pytest
 from pathlib import Path
 from unittest.mock import patch
 
 from htflow.__main__ import main
+from htflow.commands import cleanup
+from htflow.commands._mode_flags import ModeFlag, misplaced_flags, reject_misplaced_flags
 from htflow.commands.submit import htcondor as submit_htcondor
 from htflow.utils.directory import ChangeDir
+from htflow.utils.starters import write_pid_file
 from htflow.utils.filelock import lock_exclusive_nonblocking, unlock
+
+
+@pytest.fixture(autouse=True)
+def undo_no_log():
+    """run_cli() passes --no-log, which calls logging.disable(CRITICAL) for
+    the whole process. Undo it, or whichever test this xdist worker runs
+    next -- e.g. one of test_execute.py's, which read the log they wrote --
+    finds logging silently off."""
+    yield
+    logging.disable(logging.NOTSET)
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +642,30 @@ class TestSubmitHtcondorNoSharedFs:
         assert 'container_image = "docker://ubuntu:22.04"' in out
 
 
+class TestSubmitHtcondorCondorStarter:
+    @pytest.mark.parametrize("flag", ["--condor-starter", "--no-condor-starter"])
+    def test_forwarded(self, make_sub, capsys, monkeypatch, flag):
+        monkeypatch.setattr(submit_htcondor.shutil, "which", lambda name: "/usr/bin/python3")
+        a = make_sub("a")
+        assert run_cli("submit", "htcondor", "--jdl", str(a), "--mode", "manual", flag, "--dry-run") == 0
+        arguments = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("arguments"))
+        assert f" {flag}" in arguments
+
+    def test_not_forwarded_by_default(self, make_sub, capsys, monkeypatch):
+        monkeypatch.setattr(submit_htcondor.shutil, "which", lambda name: "/usr/bin/python3")
+        a = make_sub("a")
+        assert run_cli("submit", "htcondor", "--jdl", str(a), "--mode", "manual", "--dry-run") == 0
+        arguments = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("arguments"))
+        assert " --condor-starter" not in arguments
+        assert " --no-condor-starter" not in arguments
+
+    @pytest.mark.parametrize("flag", ["--condor-starter", "--no-condor-starter"])
+    def test_rejected_with_monitor_mode(self, make_sub, monkeypatch, flag):
+        monkeypatch.setattr(submit_htcondor.shutil, "which", lambda name: "/usr/bin/python3")
+        a = make_sub("a")
+        assert run_cli("submit", "htcondor", "--jdl", str(a), "--mode", "monitor", flag, "--dry-run") == 125
+
+
 class TestSubmitHtcondorContainer:
     def test_rejected_with_monitor_mode(self, make_sub, monkeypatch):
         monkeypatch.setattr(submit_htcondor.shutil, "which", lambda name: "/usr/bin/python3")
@@ -904,3 +946,78 @@ class TestCleanup:
         finally:
             unlock(fp)
             fp.close()
+
+    def test_live_starter_exits_engine_active(self, tmp_path, monkeypatch):
+        """A run that died uncleanly leaves starters using flowman/ a while"""
+        monkeypatch.chdir(tmp_path)
+        node_dir = tmp_path / "flowman" / "nodes" / "0"
+        node_dir.mkdir(parents=True)
+        # A process standing in for the starter
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as proc:
+            write_pid_file(node_dir / "starter.pid", proc.pid)
+            assert run_cli("cleanup") == 75
+            proc.kill()
+        assert (node_dir / "starter.pid").exists()
+
+    def test_other_hosts_starter_does_not_block(self, tmp_path, monkeypatch, caplog):
+        monkeypatch.chdir(tmp_path)
+        node_dir = tmp_path / "flowman" / "nodes" / "0"
+        node_dir.mkdir(parents=True)
+        (node_dir / "starter.pid").write_text("4242 1.0 elsewhere.example\n")
+        # Not through run_cli(), whose --no-log would hide the warning
+        caplog.set_level(logging.WARNING, logger=cleanup.__name__)
+        cleanup.run(argparse.Namespace())
+        assert "condor_starter 4242, left by an earlier run on host elsewhere.example" in caplog.text
+        assert not (tmp_path / "flowman").exists()
+
+    def test_dead_starter_does_not_block(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        node_dir = tmp_path / "flowman" / "nodes" / "0"
+        node_dir.mkdir(parents=True)
+        (node_dir / "starter.pid").write_text("garbage\n")
+        assert run_cli("cleanup") == 0
+        assert not (tmp_path / "flowman").exists()
+
+
+class TestModeFlags:
+    """htflow.commands._mode_flags: one check shared by execute and submit"""
+
+    FLAGS = (
+        ModeFlag("opt", "--opt", frozenset({"manual"})),
+        ModeFlag("switch", "--switch", frozenset({"manual", "future"}), default=False),
+    )
+
+    def _misplaced(self, mode, **given):
+        args = argparse.Namespace(opt=None, switch=False)
+        for k, v in given.items():
+            setattr(args, k, v)
+        return [f.option for f in misplaced_flags(args, mode, self.FLAGS)]
+
+    def test_defaults_never_misplaced(self):
+        assert self._misplaced("monitor") == []
+
+    def test_given_flag_misplaced_in_other_mode(self):
+        assert self._misplaced("monitor", opt="x", switch=True) == ["--opt", "--switch"]
+
+    def test_given_flag_accepted_in_its_modes(self):
+        assert self._misplaced("manual", opt="x", switch=True) == []
+        assert self._misplaced("future", switch=True) == []
+
+    def test_false_negation_counts_as_given(self):
+        """--no-x stores False, which differs from a None default"""
+        assert self._misplaced("monitor", opt=False) == ["--opt"]
+
+    def test_empty_string_counts_as_not_given(self):
+        """`--container "$UNSET"` was always accepted with any mode"""
+        assert self._misplaced("monitor", opt="") == []
+
+    def test_empty_container_accepted_with_monitor_mode(self, make_sub, monkeypatch):
+        monkeypatch.setattr(submit_htcondor.shutil, "which", lambda name: "/usr/bin/python3")
+        a = make_sub("a")
+        assert run_cli("submit", "htcondor", "--jdl", str(a), "--mode", "monitor", "--container", "", "--dry-run") == 0
+
+    def test_reject_exits_125(self):
+        args = argparse.Namespace(opt="x", switch=False)
+        with pytest.raises(SystemExit) as e:
+            reject_misplaced_flags(args, "monitor", self.FLAGS)
+        assert e.value.code == 125

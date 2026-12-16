@@ -89,6 +89,26 @@ Each backend module (e.g. `htflow/commands/submit/htcondor.py`) implements `add_
 
 ---
 
+### Mode-specific flags
+
+A flag that only applies to some engine modes is declared once, as a `ModeFlag` in `htflow/commands/_mode_flags.py` (skipped by discovery, like any `_`-prefixed module), rather than checked by hand in each command:
+
+```python
+@dataclass(frozen=True)
+class ModeFlag:
+    dest: str               # args.<dest>
+    option: str             # as named in error messages, e.g. "--[no-]condor-starter"
+    modes: FrozenSet[str]   # the engine modes it applies to
+    default: Any = None     # args.<dest> when the flag isn't given
+
+ENGINE_MODE_FLAGS = (ModeFlag("condor_starter", "--[no-]condor-starter", frozenset({"manual"})),)
+
+def misplaced_flags(args, mode, flags) -> List[ModeFlag]: ...
+def reject_misplaced_flags(args, mode, flags) -> None: ...   # logs each, exits 125
+```
+
+A flag counts as given when its value differs from `default` — so a `--no-x` negation that stores `False` against a `None` default counts — unless it is an empty string (e.g. `--container "$UNSET"`), which commands treat as not given. `ENGINE_MODE_FLAGS` holds the engine's own flags, which both `execute` (against its `ENGINE` argument) and `submit htcondor` (against `--mode`, since it forwards them to the inner `execute`) reject the same way; `submit htcondor` adds its own wrapper-job flags (`--no-shared-fs`, `--container`) as `SUBMIT_MODE_FLAGS`. Each command calls `reject_misplaced_flags()` first thing in its `run()`. The module also defines the argument itself for an engine flag both commands accept — `add_condor_starter_argument(parser, scope)` adds `--condor-starter`/`--no-condor-starter` (`dest="condor_starter"`, default `None`, `scope` naming what it applies to in the help text) — so neither command imports the other.
+
 ## `htflow.exit_codes`
 
 ```python
@@ -116,6 +136,10 @@ def run(df, args):
 ```
 
 `htflow/commands/__init__.py` discovers the new `<name>/` directory automatically the next time it's imported and derives the command's name from the directory itself. If `add_parser`/`run` are missing or not callable, discovery raises `RuntimeError` at import time rather than failing silently later.
+
+### Adding a new engine mode, or a mode-specific flag
+
+A new mode only needs adding to the `modes` of any existing `ModeFlag` it should accept — every other mode-specific flag rejects it automatically, in both `execute` and `submit`. A new mode-specific flag is one `ModeFlag` entry: in `ENGINE_MODE_FLAGS` if it configures the engine (so both commands accept it), or in the command's own table (like `submit htcondor`'s `SUBMIT_MODE_FLAGS`) if it only concerns that command.
 
 ### Adding a new sub-view under an existing command (e.g. `show`)
 

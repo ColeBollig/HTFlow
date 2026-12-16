@@ -221,6 +221,7 @@ def main() -> None:
             resolve_from=args.resolve_from,
             node_name_length=args.node_name_length,
             max_active_nodes=getattr(args, "max_active_nodes", DEFAULT_MAX_ACTIVE_NODES),
+            condor_starter=getattr(args, "condor_starter", None),
         )
         df = HTCondorDataFlow(files=args.jdl, config=config)
         if args.job_shapes:

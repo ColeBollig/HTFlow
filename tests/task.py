@@ -14,7 +14,8 @@
 # limitations under the License.
 
 # Minimal task executable for htflow execute integration tests.
-# Appends its --id to --log, then exits with --exit-code.
+# Appends its --id to --log (optionally also printing --echo to stdout, and
+# sleeping --sleep seconds afterwards), then exits with --exit-code.
 
 import argparse
 import os
@@ -24,7 +25,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--id",        type=int, required=True)
 parser.add_argument("--log",       default="exec.log")
 parser.add_argument("--exit-code", type=int, default=0, dest="exit_code")
+parser.add_argument("--echo",      default=None, help="also print this to stdout")
+parser.add_argument("--sleep",     type=float, default=0, help="seconds to sleep before exiting")
 args = parser.parse_args()
+
+if args.echo is not None:
+    print(args.echo, flush=True)
 
 # Multiple task.py processes can append to the same --log concurrently.
 # POSIX's O_APPEND makes that atomic; Windows has no equivalent, so lock a
@@ -48,5 +54,9 @@ finally:
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
     os.close(fd)
+
+if args.sleep > 0:
+    import time
+    time.sleep(args.sleep)
 
 sys.exit(args.exit_code)
