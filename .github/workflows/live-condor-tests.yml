@@ -85,12 +85,13 @@ jobs:
           useradd -m submituser
           chown -R submituser:submituser "${GITHUB_WORKSPACE}"
 
-      # HTFLOW_REQUIRE_CONDOR=1 turns "no reachable Schedd" from a skip into
-      # a hard failure (see tests/conftest.py's condor_schedd fixture) -- so
+      # HTFLOW_REQUIRE_CONDOR=1 turns "no reachable Schedd" (or no usable
+      # condor_starter) from a skip into a hard failure (see tests/conftest.py's
+      # condor_schedd and real_condor_starter fixtures) -- so
       # this step can only pass if these tests actually ran against the
       # minicondor above, never by silently skipping them. Selecting by the
-      # live marker (auto-applied to any test using condor_schedd) rather
-      # than by filename means a future test file gated on a live Schedd
+      # live marker (auto-applied to any test using either fixture) rather
+      # than by filename means a future test file gated on one of them
       # gets picked up here automatically, with no workflow edit.
       #
       # -n auto (pytest-xdist) spreads all live-marked items -- across

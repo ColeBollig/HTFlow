@@ -22,10 +22,13 @@ import signal
 import sys
 import textwrap
 import time
+from contextlib import contextmanager
+from typing import Optional
 
+from htflow.commands._mode_flags import ENGINE_MODE_FLAGS, add_condor_starter_argument, reject_misplaced_flags
 from htflow.config import DEFAULT_MAX_ACTIVE_NODES
 from htflow.dataflow import HTCondorDataFlow
-from htflow.engines.engine import Engine, EngineExecutionError
+from htflow.engines.engine import Engine, EngineExecutionError, EngineSetupError
 from htflow.exit_codes import EXIT_SETUP_FAILURE, EXIT_ENGINE_ACTIVE
 
 logger = logging.getLogger(__name__)
@@ -105,10 +108,98 @@ def add_parser(name: str, subparsers: argparse._SubParsersAction, common_parser:
             "0 = execute no nodes, N = limit to N"
         ),
     )
+    add_condor_starter_argument(exec_p, "manual engine")
     return exec_p
 
 
+# Signals that interrupt a run: each cleans up the engine, then exits
+INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+
+def install_handlers(handler) -> list:
+    """Install handler for each of INTERRUPT_SIGNALS, except any htflow was
+    started with ignored (e.g. SIGINT for a background job of a
+    non-interactive shell) -- whoever started it asked for those to be
+    ignored. Returns the signals handled."""
+    installed = []
+    for signum in INTERRUPT_SIGNALS:
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            logger.debug("Leaving signal %d ignored, as htflow was started", signum)
+            continue
+        signal.signal(signum, handler)
+        installed.append(signum)
+    return installed
+
+
+class _Interrupts:
+    """Interrupt handling for run(): stops the engine's running tasks exactly
+    once, however many signals arrive or whatever goes wrong."""
+
+    def __init__(self) -> None:
+        self.engine: Optional[Engine] = None
+        self._stopping = False
+        self._deferring = False
+        self._finished = False
+        self._pending: Optional[int] = None
+
+    def finished(self) -> None:
+        """The run is over (Terminate() returned its exit code), so there is
+        nothing left to interrupt: a late signal mustn't replace that code"""
+        self._finished = True
+
+    def handle(self, signum, frame) -> None:
+        """Signal handler"""
+        if self._finished:
+            logger.debug("Run already finished: ignoring signal %d", signum)
+            return
+        if self._stopping:
+            # Re-entered from inside Cleanup(), which a starter's clean
+            # shutdown makes slow: exiting here would abandon what it hasn't
+            # stopped yet, so let it finish.
+            logger.warning("Already cleaning up: ignoring signal %d", signum)
+            return
+        if self._deferring:
+            self._pending = signum
+            # Let the engine stop launching further tasks
+            if self.engine is not None:
+                self.engine.interrupt_pending = True
+            return
+        self._interrupt()
+
+    @contextmanager
+    def deferred(self):
+        """Hold off interrupts until the block finishes -- e.g. while
+        launching tasks, so none is started but missed by Cleanup(). An
+        interrupt held off is acted on even if the block raises: the error
+        is logged, and the interrupt wins."""
+        self._deferring = True
+        try:
+            yield
+        except Exception:
+            if self._pending is None:
+                raise
+            logger.exception("Error while launching tasks after being interrupted")
+        finally:
+            self._deferring = False
+        if self._pending is not None:
+            self._interrupt()
+
+    def cleanup(self) -> None:
+        """Stop the engine's running tasks, unless that already happened"""
+        if self._stopping or self.engine is None:
+            return
+        self._stopping = True
+        self.engine.Cleanup()
+
+    def _interrupt(self) -> None:
+        self.cleanup()
+        logger.info("Interrupted — cleaned up.")
+        sys.exit(1)
+
+
 def run(df: HTCondorDataFlow, args: argparse.Namespace) -> None:
+    reject_misplaced_flags(args, args.engine, ENGINE_MODE_FLAGS)
+
     try:
         engine_cls = _load_engine(args.engine)
     except (ImportError, TypeError) as e:
@@ -116,31 +207,29 @@ def run(df: HTCondorDataFlow, args: argparse.Namespace) -> None:
         sys.exit(EXIT_SETUP_FAILURE)
 
     dag = df.generate()
-    engine = None
+    interrupts = _Interrupts()
 
-    def _handle_signal(signum, frame):
-        nonlocal engine
-        if engine is not None:
-            engine.Cleanup()
-        logger.info("Interrupted — cleaned up.")
-        sys.exit(1)
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    install_handlers(interrupts.handle)
 
     try:
-        engine = engine_cls(dag, config=df.config)
+        interrupts.engine = engine_cls(dag, config=df.config)
     except EngineExecutionError as e:
         logger.error("Engine startup failed: %s", e)
         sys.exit(EXIT_ENGINE_ACTIVE)
+    except EngineSetupError as e:
+        logger.error("Engine startup failed: %s", e)
+        sys.exit(EXIT_SETUP_FAILURE)
 
+    engine = interrupts.engine
     engine.Recover()
     engine.Bootstrap()
 
     while (ec := engine.Terminate()) is None:
-        engine.Execute()
+        with interrupts.deferred():
+            engine.Execute()
         engine.Update()
 
         time.sleep(args.interval)
+    interrupts.finished()
 
     sys.exit(ec)

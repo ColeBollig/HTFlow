@@ -12,4 +12,5 @@ No flags beyond `-h`/`--help`. `cleanup` doesn't build a dataflow, so — unlike
 
 - If `flowman/` doesn't exist: prints a message, exits `0` — nothing to do.
 - If another engine currently holds `flowman/flowman.lock` (a non-blocking `fcntl` lock): refuses and exits **75** (`EXIT_ENGINE_ACTIVE`).
+- If a `condor_starter` left by an `execute manual` that died is still shutting down: likewise refuses and exits **75**. One left by a run on another host can't be checked on, so it only gets a warning. See [`docs/engines.md`](../../../docs/engines.md#orphaned-starters).
 - Otherwise: removes `flowman/` entirely, including `produced/resolved/` (job-type-shape-resolved submit files written by `execute`/`convert`).

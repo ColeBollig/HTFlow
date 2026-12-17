@@ -21,6 +21,8 @@ pip install pytest pytest-timeout
 > pip install -e ".[htcondor]"
 > ```
 > If it isn't importable, `conftest.py` transparently injects a minimal mock so the suite still runs. Every `pytest` run prints which one was used via a report header line (`htcondor2 bindings: REAL package (...)` or `MOCK stub (...)`).
+>
+> The mocks only implement what tests actually exercise: `htcondor2.Submit` and an empty `htcondor2.param` (every setting undefined), and `classad2.parseOne`/`parseNext`/`ExprTree` plus a `ClassAd` (constructible from a `dict`) with `get`/`[]`/`printOld` for old-format ads (used by `ManualEngine`'s starter mode). Anything else on either module is a bare `MagicMock`, so code that starts using more of `classad2` (or `htcondor2`) under unit test needs the stub extended to match the real bindings' behavior.
 
 ---
 
@@ -49,24 +51,25 @@ Run a specific test by name:
 ctest -R test_change_directory
 ```
 
-CTest test names match the file stems: `test_dag`, `test_dataflow`, `test_change_directory`, `test_cli`, `test_config`, `test_execute`, `test_filelock`, `test_sources`, `test_naming`, `test_monitor`, `test_submit`, `test_dagman`. `test_monitor`, `test_submit`, and `test_dagman` all skip gracefully under `ctest` if no HTCondor Schedd is reachable — see below for making that a hard failure instead.
+CTest test names match the file stems: `test_dag`, `test_dataflow`, `test_change_directory`, `test_cli`, `test_config`, `test_execute`, `test_filelock`, `test_sources`, `test_naming`, `test_starters`, `test_monitor`, `test_submit`, `test_dagman`, `test_manual_starter`. `test_monitor`, `test_submit`, and `test_dagman` all skip gracefully under `ctest` if no HTCondor Schedd is reachable, and `test_manual_starter` if no local `condor_starter` is found — see below for making that a hard failure instead.
 
 Each `ctest` target also carries a `LABELS` property mirroring the pytest markers below, so you can filter by category instead of by name. Labels are per-file, since `ctest` targets are whole files:
 
 | Target | LABELS |
 |---|---|
 | `test_monitor`, `test_submit`, `test_dagman` | `integration;live;condor;slow` |
+| `test_manual_starter` | `integration;live;condor;slow` |
 | `test_dataflow` | `unit;regression;fast` |
-| the other 8 | `unit;fast` |
+| the other 9 | `unit;fast` |
 
 ```sh
-ctest -L unit               # every file except test_monitor/test_submit/test_dagman
-ctest -L integration        # only test_monitor, test_submit, and test_dagman
+ctest -L unit               # every file except test_monitor/test_submit/test_dagman/test_manual_starter
+ctest -L integration        # only test_monitor, test_submit, test_dagman, and test_manual_starter
 ctest -L live               # same as -L integration here
 ctest -L condor             # same again -- HTCondor is the only live backend this suite has
 ctest -L regression         # test_dataflow (whole file; see below)
 ctest -L slow               # test_monitor, test_submit, and test_dagman
-ctest -LE live              # everything except the live-Schedd tests
+ctest -LE live              # everything except the tests needing a real HTCondor installation
 ```
 
 `test_dataflow` is mostly `unit`, with only its `TestEndToEndTopologies` class actually `regression` at the pytest level -- file-granular `ctest` labels can't carve that subset out, so `-L regression` runs the whole file. Use `pytest -m regression` for per-test granularity.
@@ -112,23 +115,41 @@ If individual runs still feel slow, `pytest -v --durations=0 tests/test_monitor.
 
 ---
 
+### `test_manual_starter.py` (requires a local HTCondor installation)
+
+`test_manual_starter.py` runs `ManualEngine` end-to-end through a real local `condor_starter`, with each node's job ad built by a real `condor_submit -dump` (see [`docs/engines.md`](../docs/engines.md#launch-modes)). No Schedd or other daemon is involved, but `condor_submit` must be on `PATH` and HTCondor's `STARTER` setting must name a real binary, and the real `htcondor2`/`classad2` bindings must be importable (`Cleanup()` sends each starter its shutdown command from a child Python process that imports them -- with only the mock stubs, every clean shutdown would fail and fall back to a kill); every test requests the `real_condor_starter` fixture, which skips (or fails, under `HTFLOW_REQUIRE_CONDOR=1`) when they don't. It's tagged `live` like the Schedd tests, so `.github/workflows/live-condor-tests.yml` runs it on both of its real pools (Linux and Windows).
+
+Every other test runs `ManualEngine` with its direct-launch fallback regardless of what's installed: an autouse fixture in `conftest.py` replaces `htflow.engines.manual._find_starter()` with one that finds nothing, unless the test requests `real_condor_starter`. It also makes `_running_as_root()` false, so tests that fake a starter work when the suite is run as root. `test_execute.py` covers the starter path's own logic with `condor_submit`/`condor_starter` mocked out.
+
+```sh
+HTFLOW_REQUIRE_CONDOR=1 pytest tests/test_manual_starter.py -q
+```
+
+Its `TestManualEngineContainerThroughStarter` class is opt-in on top of that: it runs container-universe nodes under Apptainer, so it needs Linux, Apptainer configured for HTCondor (its `SINGULARITY` setting naming a real binary), and an image containing `/bin/sh` named by `HTFLOW_TEST_CONTAINER_IMAGE` (a `.sif` path, an image directory, or a `docker://` reference). Without all three it skips -- even under `HTFLOW_REQUIRE_CONDOR=1`, since no CI pool provides them yet.
+
+```sh
+HTFLOW_TEST_CONTAINER_IMAGE=docker://alpine:3.20 pytest tests/test_manual_starter.py -k Container -q
+```
+
+---
+
 ### Markers
 
 Every test is auto-tagged along four independent axes by a `pytest_collection_modifyitems` hook in `conftest.py` -- no need to mark a new test by hand:
 
 | Axis | Values | Default | Auto-applied when |
 |---|---|---|---|
-| kind | `unit`, `regression`, `integration` | `unit` | `integration`: uses `condor_schedd`. `regression`: never auto-applied -- add `@pytest.mark.regression` by hand for a test guarding a fixed bug (e.g. `test_dataflow.py::TestEndToEndTopologies`, `test_submit.py::test_inner_job_tagged_with_manager_id`, `test_monitor.py::test_private_log_not_clobbered`). |
-| liveness | `live` | (unset) | uses `condor_schedd` -- requires a real, reachable HTCondor Schedd. |
-| backend | `condor` | (unset) | uses `condor_schedd`; always alongside `live`, never alone. Names *which* live backend -- currently identical to `live` since HTCondor is the only one. |
-| speed | `fast`, `slow` | `fast` | nominal runtime, not what's tested -- `slow` is 10s+. Auto-applied to `condor_schedd` tests (a real backend round trip is never sub-10s); mark any other slow test by hand. |
+| kind | `unit`, `regression`, `integration` | `unit` | `integration`: uses `condor_schedd` or `real_condor_starter`. `regression`: never auto-applied -- add `@pytest.mark.regression` by hand for a test guarding a fixed bug (e.g. `test_dataflow.py::TestEndToEndTopologies`, `test_submit.py::test_inner_job_tagged_with_manager_id`, `test_monitor.py::test_private_log_not_clobbered`). |
+| liveness | `live` | (unset) | uses `condor_schedd` (requires a real, reachable HTCondor Schedd) or `real_condor_starter` (requires a local `condor_starter`). |
+| backend | `condor` | (unset) | uses `condor_schedd` or `real_condor_starter`; always alongside `live`, never alone. Names *which* live backend -- currently identical to `live` since HTCondor is the only one. |
+| speed | `fast`, `slow` | `fast` | nominal runtime, not what's tested -- `slow` is 10s+. Auto-applied to `condor_schedd` tests (a real backend round trip is never sub-10s) and `real_condor_starter` tests (real jobs, some waited on to start or shut down); mark any other slow test by hand. |
 
 Axes aren't strictly exclusive -- a test can be `regression` and `integration`/`live`/`condor`/`slow` at once (all three regression examples above are).
 
 Select or exclude by marker directly:
 
 ```sh
-pytest -m live                   # only the live-Schedd tests
+pytest -m live                   # only the tests needing a real HTCondor installation
 pytest -m "not live"             # everything except them (works with no HTCondor installed at all)
 pytest -m unit                   # fast, isolated tests only
 pytest -m regression             # tests guarding a specific fixed bug

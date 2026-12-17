@@ -65,6 +65,7 @@ except ImportError:
 
     _mock = MagicMock()
     _mock.Submit = _Submit
+    _mock.param = {}  # No configuration: every setting is undefined
     sys.modules["htcondor2"] = _mock
     _HTCONDOR2_SOURCE = "MOCK stub (real htcondor2 package not installed)"
 
@@ -72,18 +73,113 @@ except ImportError:
 # registered into sys.modules, not this module's namespace).
 import htcondor2
 
-# classad2 is the same story -- htflow.engines.monitor imports it
-# unconditionally (only ever used inside its _CONDOR_JOB_AD branch, never
-# exercised outside a real self-submitted job), so merely importing that
+# classad2 is the same story -- htflow.engines.monitor and
+# htflow.engines.manual import it unconditionally, so merely importing either
 # module -- even just to reference a constant, as test_submit.py does --
 # breaks collection on a platform without the real package.
 try:
     import classad2
     _CLASSAD2_SOURCE = f"REAL package ({classad2.__file__})"
+    _CLASSAD2_IS_REAL = True
 except ImportError:
     from unittest.mock import MagicMock
-    sys.modules["classad2"] = MagicMock()
+
+    class _ExprTree:
+        """Minimal stand-in for classad2.ExprTree: just its source text."""
+
+        def __init__(self, text: str):
+            self._text = text
+
+        def __str__(self):
+            return self._text
+
+    def _parse_value(value: str):
+        if value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        try:
+            return int(value)
+        except ValueError:
+            pass
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            return value[1:-1].replace('\\"', '"')
+        return value
+
+    class _ClassAd:
+        """Minimal stand-in for classad2.ClassAd on old-format ads:
+        case-insensitive lookup, and printOld() writing back each attribute's
+        source text under the name it was first given."""
+
+        def __init__(self, input=None):
+            self._attrs = {}  # lowercased name -> (name, source text)
+            for name, value in (input or {}).items():
+                self[name] = value
+
+        def _set(self, name: str, text: str):
+            self._attrs[name.lower()] = (self._attrs.get(name.lower(), (name,))[0], text)
+
+        def __setitem__(self, name: str, value):
+            if isinstance(value, _ExprTree):
+                text = str(value)
+            elif isinstance(value, bool):
+                text = "true" if value else "false"
+            elif isinstance(value, str):
+                # Old ClassAd format escapes only quotes: a Windows path's
+                # backslashes stay as they are
+                text = '"' + value.replace('"', '\\"') + '"'
+            else:
+                text = str(value)
+            self._set(name, text)
+
+        def __getitem__(self, name: str):
+            return _parse_value(self._attrs[name.lower()][1])
+
+        def __contains__(self, name: str):
+            return name.lower() in self._attrs
+
+        def __len__(self):
+            return len(self._attrs)
+
+        def get(self, name: str, default=None):
+            return self[name] if name in self else default
+
+        def printOld(self) -> str:
+            return "".join(f"{name} = {text}\n" for name, text in self._attrs.values())
+
+    def _parse_lines(lines) -> _ClassAd:
+        ad = _ClassAd()
+        for line in lines:
+            name, sep, value = line.partition("=")
+            if sep:
+                ad._set(name.strip(), value.strip())
+        return ad
+
+    def _parseOne(text: str) -> _ClassAd:
+        """Minimal stand-in for classad2.parseOne on old-format ads: every
+        `name = value` line is merged into one ad, the last value winning."""
+        return _parse_lines(text.splitlines())
+
+    def _parseNext(text: str):
+        """Minimal stand-in for classad2.parseNext on old-format ads: the
+        first block of lines after any leading blank lines, ending at the
+        next blank line; None if there is no such block."""
+        block = []
+        for line in text.splitlines():
+            if not line.strip():
+                if block:
+                    break
+                continue
+            block.append(line)
+        ad = _parse_lines(block)
+        return ad if len(ad) else None
+
+    _classad2_mock = MagicMock()
+    _classad2_mock.ClassAd = _ClassAd
+    _classad2_mock.ExprTree = _ExprTree
+    _classad2_mock.parseOne = _parseOne
+    _classad2_mock.parseNext = _parseNext
+    sys.modules["classad2"] = _classad2_mock
     _CLASSAD2_SOURCE = "MOCK stub (real classad2 package not installed)"
+    _CLASSAD2_IS_REAL = False
 
 
 def pytest_report_header(config):
@@ -162,6 +258,60 @@ def condor_schedd():
     return htcondor2.Schedd()
 
 
+# ---------------------------------------------------------------------------
+# Local condor_starter availability -- gates tests/test_manual_starter.py
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _manual_engine_without_condor_starter(request, monkeypatch):
+    """ManualEngine launches nodes through the local condor_starter whenever
+    one is found (htflow.engines.manual._find_starter()). Force its direct-
+    subprocess fallback for every test that doesn't explicitly request
+    real_condor_starter, so ManualEngines created *in this test process*
+    behave identically with or without HTCondor installed on the host.
+
+    This can't reach an `htflow execute manual` running inside a real
+    HTCondor job -- e.g. the inner engine of test_submit.py's and
+    test_dagman.py's live `submit htcondor --mode manual` tests -- which, on
+    an execute node with HTCondor, launches its nodes through nested
+    condor_starters by default, as it would for a real user."""
+    if "real_condor_starter" in request.fixturenames:
+        return
+    from htflow.engines import manual
+    monkeypatch.setattr(manual, "_find_starter", lambda: None)
+    # Tests faking a starter expect it to be used, even when run as root
+    monkeypatch.setattr(manual, "_running_as_root", lambda: False)
+
+
+@pytest.fixture
+def real_condor_starter():
+    """Require a usable local condor_starter (found the same way ManualEngine
+    finds it); returns its path.
+
+    Also requires the real htcondor2/classad2 bindings: Cleanup() sends
+    each starter its shutdown command from a child Python process that
+    imports them, so with only the mock stubs (e.g. HTCondor's tools on
+    PATH but its bindings not on PYTHONPATH) every clean shutdown would fail
+    and fall back to killing the starter.
+
+    Skips when either is missing, or fails under HTFLOW_REQUIRE_CONDOR=1 --
+    exactly like condor_schedd.
+    """
+    from htflow.engines import manual
+    if not (_HTCONDOR2_IS_REAL and _CLASSAD2_IS_REAL):
+        starter, detail = None, "htcondor2/classad2 are not installed (using the mock stubs)"
+    else:
+        starter = manual._find_starter()
+        detail = "needs condor_submit on PATH and a valid STARTER setting"
+    if starter is None:
+        reason = f"{CONDOR_SKIP_MARKER}: no usable local condor_starter found ({detail})"
+        if HTFLOW_REQUIRE_CONDOR:
+            pytest.fail(f"{reason} -- HTFLOW_REQUIRE_CONDOR is set, treating this as a failure")
+        pytest.skip(reason)
+
+    return starter
+
+
 def pytest_collection_modifyitems(config, items):
     """Auto-tag every test along four axes: kind (unit/regression/integration),
     liveness (live), backend (condor), and speed (fast/slow).
@@ -169,6 +319,9 @@ def pytest_collection_modifyitems(config, items):
     - Any test using condor_schedd (directly or transitively) gets `live`,
       `integration`, `condor`, and `slow` -- it needs a real Schedd, and a
       real backend daemon round trip is never sub-10s.
+    - Any test using real_condor_starter gets `live`, `integration`,
+      `condor`, and `slow` -- it needs a real local HTCondor installation,
+      and runs real jobs (some waiting on them to start or shut down).
     - Everything else defaults to `unit` and `fast` unless already marked
       otherwise by hand (e.g. @pytest.mark.regression).
     """
@@ -176,7 +329,8 @@ def pytest_collection_modifyitems(config, items):
     SPEED_MARKERS = {"fast", "slow"}
 
     for item in items:
-        if "condor_schedd" in getattr(item, "fixturenames", ()):
+        fixturenames = getattr(item, "fixturenames", ())
+        if "condor_schedd" in fixturenames or "real_condor_starter" in fixturenames:
             item.add_marker(pytest.mark.live)
             item.add_marker(pytest.mark.integration)
             item.add_marker(pytest.mark.condor)

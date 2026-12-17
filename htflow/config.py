@@ -32,6 +32,12 @@ def validate_max_active_nodes(value: int) -> None:
         )
 
 
+# What a job running in HTFlow's own environment is given of it, as a JDL
+# `getenv` list: DAGMan's list for its manager job (DagmanUtils::
+# writeSubmitFile), less PERL*, PEGASUS_* and the BEARER_TOKEN* credentials.
+SHARED_ENVIRONMENT_GETENV = "CONDOR_CONFIG,_CONDOR_*,PATH,PYTHONPATH,TZ,HOME,USER,LANG,LC_ALL,ASAN_OPTIONS,LSAN_OPTIONS"
+
+
 @dataclass(frozen=True)
 class ExecutionConfig:
     """Shared, static configuration controlling the behavior of a dataflow and its execution.
@@ -44,6 +50,10 @@ class ExecutionConfig:
     resolve_from: Optional[Path] = None
     node_name_length: int = DEFAULT_HASH_LENGTH
     max_active_nodes: int = DEFAULT_MAX_ACTIVE_NODES
+    # manual engine only: launch nodes through a local condor_starter.
+    # None = when one is found and not running as root, True = always (an
+    # error if none is usable, or as root), False = never.
+    condor_starter: Optional[bool] = None
 
     def __post_init__(self) -> None:
         validate_hash_length(self.node_name_length)

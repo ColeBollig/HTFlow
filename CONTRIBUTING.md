@@ -29,7 +29,7 @@ ctest
 
 Or run `pytest` directly from `tests/` (optionally targeting a single file, e.g. `pytest test_dataflow.py -v`).
 
-When the real `htcondor` package isn't importable, `tests/conftest.py` transparently injects a minimal mock so the suite still runs. Every `pytest` run prints which one was used via a report header line (`htcondor2 bindings: REAL package (...)` or `MOCK stub (...)`) — check this if a test's behavior seems off on a platform without real bindings (e.g. macOS).
+When the real `htcondor` package isn't importable, `tests/conftest.py` transparently injects minimal `htcondor2`/`classad2` mocks so the suite still runs; they cover only what tests use, so new uses of either module may need the stub extended (see [`tests/README.md`](tests/README.md)). Every `pytest` run prints which one was used via a report header line (`htcondor2 bindings: REAL package (...)` or `MOCK stub (...)`) — check this if a test's behavior seems off on a platform without real bindings (e.g. macOS).
 
 See [`tests/README.md`](tests/README.md) for more detail.
 

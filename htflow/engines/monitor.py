@@ -343,6 +343,12 @@ class MonitorEngine(Engine):
         limit = self.config.max_active_nodes
 
         for idx, i in enumerate(self._dag.internal.ready_nodes):
+            if self.interrupt_pending:
+                # About to be cleaned up: submitting more would only mean
+                # removing them again
+                logger.info("Interrupted: not submitting %d more nodes", len(self._dag.internal.ready_nodes) - idx)
+                break
+
             if limit != -1 and len(self._dag.internal.active_nodes) >= limit:
                 logger.debug("Max limit of active nodes %d reached: Deferring execution of %d nodes", limit, len(self._dag.internal.ready_nodes) - idx)
                 break

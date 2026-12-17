@@ -24,6 +24,11 @@ class EngineExecutionError(Exception):
     pass
 
 
+class EngineSetupError(Exception):
+    """An engine can't run as configured (e.g. a required tool is missing)"""
+    pass
+
+
 class Engine(ABC):
     @classmethod
     def work_dir(cls) -> Path:
@@ -36,6 +41,10 @@ class Engine(ABC):
     def __init__(self, config: Optional[ExecutionConfig] = None) -> None:
         """High level common engine initialization"""
         self.config = config or ExecutionConfig()
+        # Set (by `htflow execute`) when an interrupt arrives that will be
+        # acted on once the current Execute() returns: Execute() may stop
+        # launching further tasks, which Cleanup() would only stop again.
+        self.interrupt_pending = False
         self._work_dir = self.work_dir()
         self._work_dir.mkdir(exist_ok=True)
         self._lock_fp = None

@@ -20,7 +20,7 @@ Because same-host is guaranteed, `should_transfer_files = NO`, `initialdir` set 
 
 `ManualEngine` submitted as a **vanilla** universe job, matched to whatever execute node satisfies `requirements` — no guarantee it resembles the submit machine at all. Two ways to run it:
 
-**Default (assumes a shared filesystem)** — `should_transfer_files = NO`, `initialdir` forced to the submitting directory, no `getenv` at all. Zero setup, correct on a shared-filesystem pool (CHTC's own pools included), wrong on a heterogeneous one. The empty `getenv` is a deliberate choice: the target pool is assumed to already put `htflow` (and whatever it needs to import) on the job's own default `PATH` — nothing is inherited from the submitting shell.
+**Default (assumes a shared filesystem)** — `should_transfer_files = NO`, `initialdir` forced to the submitting directory, and the same scoped `getenv` as `--mode monitor`. Zero setup, correct on a shared-filesystem pool (CHTC's own pools included), wrong on a heterogeneous one. The job finds `htflow` (and whatever it needs to import) through the submitting shell's own `PATH`/`PYTHONPATH`, which are assumed to be valid on the execute node too.
 
 **`--no-shared-fs`** — assumes `htflow` is installed on the execute node instead of assuming shared storage, and does real HTCondor file transfer:
 

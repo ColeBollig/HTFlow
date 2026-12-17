@@ -25,18 +25,13 @@ from typing import List, Union
 
 import htcondor2
 
+from htflow.commands._mode_flags import ENGINE_MODE_FLAGS, ModeFlag, add_condor_starter_argument, reject_misplaced_flags
+from htflow.config import SHARED_ENVIRONMENT_GETENV
 from htflow.dataflow import HTCondorDataFlow
 from htflow.engines.engine import Engine
 from htflow.exit_codes import EXIT_SETUP_FAILURE
 
 logger = logging.getLogger(__name__)
-
-
-# Forwarded from the submitter's own environment so the job can find the
-# same htcondor2/classad2 bindings and config -- only valid when the job
-# is guaranteed to run in the submitter's own environment (local universe
-# always; vanilla universe only outside --no-shared-fs).
-_SHARED_ENVIRONMENT_GETENV = "CONDOR_CONFIG,_CONDOR_*,PATH,PYTHONPATH,TZ,HOME,USER,LANG,LC_ALL,ASAN_OPTIONS,LSAN_OPTIONS"
 
 
 def _local_universe_defaults(args: argparse.Namespace, df: HTCondorDataFlow) -> dict:
@@ -45,7 +40,8 @@ def _local_universe_defaults(args: argparse.Namespace, df: HTCondorDataFlow) -> 
         "universe": "local",
         "should_transfer_files": "NO",
         "initialdir": str(Path.cwd()),
-        "getenv": _SHARED_ENVIRONMENT_GETENV,
+        # So the job can find the same htcondor2/classad2 bindings and config
+        "getenv": SHARED_ENVIRONMENT_GETENV,
     }
 
 
@@ -100,7 +96,8 @@ def _vanilla_universe_defaults(args: argparse.Namespace, df: HTCondorDataFlow) -
     else:
         desc["should_transfer_files"] = "NO"
         desc["initialdir"] = str(Path.cwd())
-        desc["getenv"] = _SHARED_ENVIRONMENT_GETENV
+        # Only valid here: --no-shared-fs may run in another environment
+        desc["getenv"] = SHARED_ENVIRONMENT_GETENV
 
     if args.container:
         desc["container_image"] = _submit_string(args.container)
@@ -112,6 +109,13 @@ MODE_DEFAULTS = {
     "manual": _vanilla_universe_defaults,
     "monitor": _local_universe_defaults,
 }
+
+# Flags of the submitted job itself that only apply to some --mode values
+# (the inner engine's own mode-specific flags are ENGINE_MODE_FLAGS)
+SUBMIT_MODE_FLAGS = (
+    ModeFlag("no_shared_fs", "--no-shared-fs", frozenset({"manual"}), default=False),
+    ModeFlag("container", "--container", frozenset({"manual"})),
+)
 
 
 def add_parser(name: str, subparsers: argparse._SubParsersAction, common_parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -154,6 +158,7 @@ def add_parser(name: str, subparsers: argparse._SubParsersAction, common_parser:
         metavar="IMAGE",
         help="--mode manual only. Run the job inside this container image (sets 'container_image').",
     )
+    add_condor_starter_argument(htcondor_p, "--mode manual")
     htcondor_p.add_argument(
         "--dry-run",
         dest="dry_run",
@@ -257,6 +262,9 @@ def _inner_execute_arguments(args: argparse.Namespace, transferred: bool) -> Lis
 
     parts += ["--node-name-length", str(args.node_name_length)]
 
+    if args.condor_starter is not None:
+        parts.append("--condor-starter" if args.condor_starter else "--no-condor-starter")
+
     return parts
 
 
@@ -307,9 +315,7 @@ def _build_submit(args: argparse.Namespace, df: HTCondorDataFlow) -> htcondor2.S
 
 
 def run(df: HTCondorDataFlow, args: argparse.Namespace) -> None:
-    if args.mode != "manual" and (args.no_shared_fs or args.container):
-        logger.error("--no-shared-fs and --container only apply to --mode manual")
-        sys.exit(EXIT_SETUP_FAILURE)
+    reject_misplaced_flags(args, args.mode, SUBMIT_MODE_FLAGS + ENGINE_MODE_FLAGS)
 
     df.generate()  # fail fast, before touching the schedd
 

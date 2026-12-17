@@ -38,7 +38,7 @@ htflow cleanup
 | Command | Description |
 |---|---|
 | `convert [FILE]` | Write an HTCondor DAGMan file |
-| `execute manual` | Run the workflow locally as subprocesses |
+| `execute manual` | Run the workflow locally as subprocesses — through a local `condor_starter` when HTCondor is installed (see below) |
 | `execute monitor` | Submit the workflow to a local HTCondor Schedd and watch it |
 | `submit htcondor --mode manual` | Submit `execute manual` itself as an HTCondor **vanilla** universe job |
 | `submit htcondor --mode monitor` | Submit `execute monitor` itself as an HTCondor **local** universe job |
@@ -75,6 +75,13 @@ By default, relative paths inside a submit file (`executable`, `transfer_input_f
 
 Pass `--relative-to-source` to restore the opposite behavior — each JDL's own directory becomes the base for its relative paths (a per-task `chdir` for `execute`, a DAGMan `DIR <directory>` clause for `convert`). Or pass `--resolve-from PATH` for a fundamentally different approach: instead of changing where anything runs, it rewrites each node's relative `transfer_input_files`/`transfer_output_files` entries in place to absolute paths under `PATH` (URLs and already-absolute entries are left alone). It never touches `executable`/`arguments` and never changes any working directory — `execute`/`convert` behave exactly as the default case once the rewrite is done. The two flags are mutually exclusive. All three behaviors are driven by a single shared `ExecutionConfig` object; see [`docs/config.md`](docs/config.md).
 
+`execute manual` launches each task in one of two ways, chosen once per run and logged at `INFO`:
+
+- **Through `condor_starter`** — by default, when `condor_submit` is on `PATH` and HTCondor's `STARTER` setting names a real binary, unless HTFlow is running as root (which a starter refuses to run jobs as). Each node's job ad is built with `condor_submit -dump` (no Schedd is contacted) and run by a hand-run `condor_starter`, so the JDL's `output`/`error`/`input`, `environment`, `getenv`, `log`, `initialdir` and the like are honored. Of HTFlow's own environment, the job gets `PATH`, `PYTHONPATH`, `HOME` and a few more (the ones DAGMan keeps), plus whatever its JDL's `getenv` asks for; `getenv = false` opts out, and container jobs only get what they ask for. `scheduler` universe jobs run as `local`; `grid`, `parallel` and `vm` jobs fail. Still nothing a Schedd/shadow provides: no file transfer, no `periodic_*`/`on_exit_*` policy.
+- **Directly** — otherwise. Only `executable` and `arguments` are used, and the task inherits HTFlow's whole environment; everything else in the JDL (including `output`/`error`) is ignored.
+
+The same JDL can therefore behave differently depending on whether HTCondor is installed where `execute manual` runs. Pass `--no-condor-starter` to always launch directly, or `--condor-starter` to require a starter (exit code **125** if none is usable, or when running as root). See [`docs/engines.md`](docs/engines.md#launch-modes).
+
 `--relative-to-source` also governs where job-type-shape resolved submit files land — see [Engine Working Directory](#engine-working-directory) below. `--resolve-from` reuses that same resolved-file mechanism (writing a `.resolved` file only when a rewrite actually happened) but does not change its placement.
 
 ---
@@ -92,6 +99,7 @@ Pass `--relative-to-source` to restore the opposite behavior — each JDL's own 
 | [`docs/dag.md`](docs/dag.md) | DAG data structure |
 | [`docs/utils/directory.md`](docs/utils/directory.md) | `ChangeDir` context manager |
 | [`docs/utils/naming.md`](docs/utils/naming.md) | `hash_name()` — content-addressed naming |
+| [`docs/utils/starters.md`](docs/utils/starters.md) | Finding `condor_starter`s an earlier run left running |
 
 ---
 
@@ -101,6 +109,8 @@ When `execute` runs, it creates a `flowman/` directory in the current working di
 
 - `flowman.lock` — exclusive file lock preventing concurrent engine runs
 - `manual.state` — `manual` engine only: completion log used by `Recover()` to resume interrupted runs
+- `nodes/<id>/` — `manual` engine through `condor_starter` only: each node's `job.ad` (from `condor_submit -dump`), `result.ad` (the starter's report of the job's exit), `StarterLog`, `starter.address` (the running starter's command address, which `Cleanup()` uses to shut it down), `starter.pid` (its pid, launch time and host, until HTFlow reaps it — if this run dies first, the next run waits for that starter to shut itself down), `off_fast.log` (the shutdown command's own errors), and the starter's private `condor_procd` pipe and log (it serves as the starter's `LOCK`/`RUN`)
+- `execute/` — `manual` engine through `condor_starter` only: holds each running node's starter sandbox (`dir_<pid>/`, removed when its starter exits — or, for a starter that was killed instead, at the next `execute manual` run's start, once it is no longer running)
 - `dataflow.shared.log` — `monitor` engine only: the real HTCondor job event log it submits every job's `dagman_log` into, and watches for `SUBMIT`/`JOB_TERMINATED`/`JOB_ABORTED`/`CLUSTER_REMOVE` events
 - `produced/resolved/` — resolved submit files, created by `execute` **or** `convert` whenever a node's transfer lists change — from a `JobType` shape (see [Job Type Shapes](docs/dataflow.md#job-type-shapes)), from `--resolve-from` rewriting a relative entry to absolute, or both — and `--relative-to-source` isn't set. Only created when there's actually something to resolve.
 

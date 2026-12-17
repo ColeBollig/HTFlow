@@ -32,12 +32,12 @@ markers = [
     # Kind: what the test is for. Not strictly exclusive (e.g. regression + integration).
     "unit: isolated test of a single component's logic, no live external system. Default.",
     "regression: guards against a previously-fixed bug recurring; apply by hand.",
-    "integration: exercises multiple components across a real boundary. Auto-applied via the condor_schedd fixture.",
-    # Liveness: requires a live, reachable HTCondor Schedd.
-    "live: requires a live, reachable HTCondor Schedd. Auto-applied via the condor_schedd fixture.",
+    "integration: exercises multiple components across a real boundary. Auto-applied via the condor_schedd and real_condor_starter fixtures.",
+    # Liveness: requires a real HTCondor installation.
+    "live: requires a real HTCondor installation -- a live, reachable Schedd (condor_schedd fixture) or a local condor_starter (real_condor_starter fixture). Auto-applied via those fixtures.",
     # Backend: subset of `live` naming which backend is exercised.
     "condor: the live backend is HTCondor. Auto-applied alongside `live`; currently identical to it.",
     # Speed: based on nominal runtime, not what's tested.
     "fast: well under 10 seconds. Default.",
-    "slow: 10+ seconds, e.g. a real backend daemon round trip. Auto-applied via the condor_schedd fixture.",
+    "slow: 10+ seconds, e.g. a real backend daemon round trip. Auto-applied via the condor_schedd and real_condor_starter fixtures.",
 ]
